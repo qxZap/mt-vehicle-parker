@@ -1,23 +1,56 @@
 // Vehicle Parker -- Ctrl+F10, as plugins\mt_plugin_VehicleParker.dll.
 //
-// Despawns every vehicle you own that is not a camper (class Campy_C or a
-// subclass of it), through the game's own ServerDespawnVehicle -- the vehicle
+// Despawns every vehicle you own that is not a camper, through the game's own ServerDespawnVehicle -- the vehicle
 // list's Despawn button -- so vehicles go back to your list, nothing is deleted.
 //
 // Ported from capitalist_economy\src\dllmain.cpp unchanged in behaviour; it no
 // longer hooks ProcessEvent itself but asks the loader to run it on the game
 // thread. Remove the DLL to turn it off.
+//
+// A camper is any vehicle whose row says so: VehicleRow.VehicleType Motorhome (vanilla Campy) or Caravan
+// (Proxy's TechCaravan / ToyHauler, 2026-11-19), read off every loaded vehicle table, so a mod's camper is
+// kept without a list here. Its VehicleClass names the actor class to keep.
 
+#include <set>
 #include <string>
 #include <vector>
 #include "../include/mt_plugin.hpp"
 
 using namespace mt;
 
-static bool classIs(uintptr_t cls, const char* prefix) {
+static bool classIn(uintptr_t cls, const std::set<std::string>& names) {
     for (int i = 0; cls && i < 32; i++, cls = superOf(cls))
-        if (fname(cls + L().obj_name).rfind(prefix, 0) == 0) return true;
+        if (names.count(fname(cls + L().obj_name))) return true;
     return false;
+}
+
+// Actor class names of every Motorhome / Caravan row in the loaded vehicle tables.
+static std::set<std::string> camperClasses() {
+    std::set<std::string> out;
+    uintptr_t cTable = api->find_object("Class", "DataTable", "/Script/Engine");
+    uintptr_t sRow = api->find_object("ScriptStruct", "VehicleRow", "/Script/MotorTown");
+    int oType = off(sRow, "VehicleType"), oClass = off(sRow, "VehicleClass");
+    if (!cTable || !sRow || oType < 0 || oClass < 0) return out;
+    const uint8_t MOTORHOME = 9, CARAVAN = 10;  // EMTVehicleType, from the 2026-11-16 usmap
+    for (int i = 0, n = api->num_objects(); i < n; i++) {
+        uintptr_t t = api->object(i);
+        if (!t || isCDO(t) || classOf(t) != cTable) continue;
+        int rs = -1;
+        for (int x = 0x28; x <= 0x48 && rs < 0; x += 8)
+            if (get<uintptr_t>(t + x) == sRow) rs = x;
+        if (rs < 0) continue;
+        uintptr_t el = get<uintptr_t>(t + rs + 8); int num = get<int>(t + rs + 16);
+        for (int j = 0; j < num; j++) {  // TSetElement: FName, uint8*, hash links = 24 bytes
+            uintptr_t row = get<uintptr_t>(el + 24ull * j + 8);
+            if (!row) continue;
+            uint8_t ty = get<uint8_t>(row + oType);
+            if (ty != MOTORHOME && ty != CARAVAN) continue;
+            std::string cls = fname(row + oClass + 8);  // FSoftObjectPath: PackageName, AssetName
+            if (!cls.empty() && cls != "None" && out.insert(cls).second)
+                MT_LOG("despawn: camper class %s (row %s)", cls.c_str(), fname(el + 24ull * j).c_str());
+        }
+    }
+    return out;
 }
 
 static void doDespawn(void*) {
@@ -59,13 +92,15 @@ static void doDespawn(void*) {
     int oOwnerPS = off(vehCls, "Net_OwnerPlayerState"), oVid = off(vehCls, "Net_VehicleId");
     if (!myPS || oOwnerPS < 0 || oVid < 0) { MT_LOG("despawn: ABORT, player state %p owner+%x id+%x", (void*)myPS, oOwnerPS, oVid); return; }
 
+    std::set<std::string> camp = camperClasses();
+    if (camp.empty()) { camp.insert("Campy_C"); MT_LOG("despawn: no camper rows found -- keeping Campy_C only"); }
     std::vector<uintptr_t> mine;
     int campers = 0, others = 0;
     for (int i = 0, n = api->num_objects(); i < n; i++) {
         uintptr_t o = api->object(i);
         if (!o || isCDO(o) || !api->is_a(classOf(o), vehCls)) continue;
         if (get<uintptr_t>(o + oOwnerPS) != myPS) { others++; continue; }
-        if (classIs(classOf(o), "Campy")) {
+        if (classIn(classOf(o), camp)) {
             campers++;
             MT_LOG("despawn: keep  %-28s id %lld (camper)", fname(classOf(o) + L().obj_name).c_str(), get<int64_t>(o + oVid));
             continue;
@@ -92,6 +127,7 @@ static void doDespawn(void*) {
 static DWORD WINAPI hotkeys(LPVOID) {
     bool down = false, announced = false;
     for (;;) {
+        if (api->stopping()) return 0;   // the game is closing: this thread ends with it
         Sleep(50);
         if (!announced && api->game_thread_ready()) { MT_LOG("despawn: Ctrl+F10 ready"); announced = true; }
         bool now = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_F10) & 0x8000);
