@@ -46,6 +46,7 @@ static std::set<std::string> camperClasses() {
             uint8_t ty = get<uint8_t>(row + oType);
             if (ty != MOTORHOME && ty != CARAVAN) continue;
             std::string cls = fname(row + oClass + 8);  // FSoftObjectPath: PackageName, AssetName
+            if (!cls.empty() && cls[0] == '/') cls = fname(row + oClass + 16);  // +8 is the package path, never a class name: no camper was kept
             if (!cls.empty() && cls != "None" && out.insert(cls).second)
                 MT_LOG("despawn: camper class %s (row %s)", cls.c_str(), fname(el + 24ull * j).c_str());
         }
